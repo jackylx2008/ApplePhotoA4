@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="blue" x2="0" y2="1">
+      <stop stop-color="#43bdff"/><stop offset="1" stop-color="#1254d5"/>
+    </linearGradient>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#83ccff"/><stop offset="1" stop-color="#efffff"/>
+    </linearGradient>
+    <clipPath id="frame"><rect x="225" y="340" width="574" height="390" rx="24"/></clipPath>
+  </defs>
+  <rect x="100" y="110" width="824" height="824" rx="188" fill="#063479" opacity=".2"/>
+  <rect x="100" y="100" width="824" height="824" rx="188" fill="url(#blue)"/>
+  <rect x="294" y="211" width="436" height="616" rx="40" fill="#03479e" opacity=".35" transform="rotate(10 512 512)"/>
+  <rect x="294" y="197" width="436" height="616" rx="40" fill="#e9f6ff" transform="rotate(10 512 512)"/>
+  <g transform="rotate(-8 512 512)">
+    <rect x="193" y="324" width="638" height="454" rx="54" fill="#073490" opacity=".25"/>
+    <rect x="193" y="308" width="638" height="454" rx="54" fill="white"/>
+    <g clip-path="url(#frame)">
+      <rect x="225" y="340" width="574" height="390" fill="url(#sky)"/>
+      <circle cx="645" cy="458" r="54" fill="#ffdb6a"/>
+      <path d="M225 512Q343 411 523 567T799 540V730H225Z" fill="#3fc5da"/>
+      <path d="M225 642Q378 670 530 571T799 580V730H225Z" fill="#04a69f"/>
+      <path d="M225 708Q470 535 799 710V730H225Z" fill="#5352d9"/>
+    </g>
+  </g>
+</svg>
