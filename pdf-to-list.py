@@ -21,7 +21,9 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from flows.modules.build_app import MIN_OS, build_icon
+from flows.modules.build_app import build_icon
+
+MIN_OS = "14.4"
 
 
 def build_reader(root: Path) -> Path:

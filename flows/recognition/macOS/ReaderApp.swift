@@ -21,6 +21,10 @@ final class ReaderDelegate: NSObject, NSApplicationDelegate {
 
 struct ReaderWindow: View {
     @StateObject private var model = ReaderModel()
+    @State private var showFlow = false
+    @State private var confirmingDelete = false
+    @State private var showingDuplicates = false
+    @State private var removing = Set<Int>()
 
     var body: some View {
         VStack(spacing: 16) {
@@ -34,6 +38,8 @@ struct ReaderWindow: View {
                         .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("导出去重 PDF…") { showingDuplicates = true }
+                    .disabled(!model.readyForExport)
                 if model.reader != nil { Button("清空", action: model.clear) }
                 Button(model.reader == nil ? "选择 PDF…" : "更换 PDF…", action: model.pick)
                     .keyboardShortcut("o").controlSize(.large)
@@ -54,8 +60,8 @@ struct ReaderWindow: View {
                 if model.busy {
                     Button("停止", action: model.cancel).keyboardShortcut(.cancelAction)
                 } else {
-                    let pending = model.visible.filter { $0.pending && $0.pc == nil && $0.error == nil }
-                    Button("批量复核待核对项（\(pending.count)）…") { model.prepare(pending) }
+                    let pending = model.batchCandidates
+                    Button("批量复核区域（\(pending.count)）…") { model.prepare(pending) }
                         .disabled(pending.isEmpty)
                         .help("只选取当前列表中尚未发给 PC 的待核对项，发送前可以查看范围")
                     Button(model.scanTitle, action: model.scanOrMatch)
@@ -67,10 +73,16 @@ struct ReaderWindow: View {
         .frame(minWidth: 1000, minHeight: 685)
         .onChange(of: model.rules) { old, _ in model.rematch(previous: old) }
         .onChange(of: model.onlyPending) { model.selectVisible() }
-        .onChange(of: model.ruleFilter) { model.selectVisible() }
         .alert("操作提示", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
             Button("知道了") { model.failure = nil }
         } message: { Text(model.failure ?? "") }
+        .sheet(isPresented: $showingDuplicates, onDismiss: {
+            let pages = removing
+            removing = []
+            if !pages.isEmpty { model.export(pages) }
+        }) {
+            DuplicateSheet(model: model, removing: $removing)
+        }
         .sheet(item: $model.request) { request in
             ReviewSheet(request: request) { selection in
                 model.request = nil
@@ -83,9 +95,23 @@ struct ReaderWindow: View {
         VStack(spacing: 9) {
             HStack {
                 Text("匹配规则").font(.headline)
-                Text("每行一条正则表达式").font(.callout).foregroundStyle(.secondary)
+                Text("JZ-C2 优先，其次 C2，再按顺序尝试其他规则。每页命中即停止。").font(.callout)
+                Button("匹配流程图") { showFlow = true }
+                    .buttonStyle(.link)
+                    .popover(isPresented: $showFlow) { MatchFlow(rules: model.enabled) }
                 Spacer()
                 Menu("常用规则") {
+                    let presets = Rule.projectPresets
+                    Button("添加全部四条项目规则") {
+                        for item in presets where !model.rules.contains(where: { $0.pattern == item.pattern }) {
+                            model.rules.append(item); model.rules.sort { $0.priority < $1.priority }
+                        }
+                    }
+                    ForEach(presets) { item in
+                        Button(item.name) { model.rules.append(item); model.rules.sort { $0.priority < $1.priority } }
+                            .disabled(model.rules.contains { $0.pattern == item.pattern })
+                    }
+                    Divider()
                     Button("资料编号") { model.rules.append(.documentID()) }
                     Button("拍摄时间") { model.rules.append(.time()) }
                 }.fixedSize()
@@ -119,7 +145,7 @@ struct ReaderWindow: View {
                         }
                     }.padding(.horizontal, 4).padding(.vertical, 3)
                 }
-                .frame(height: model.rules.count == 1 ? 52 : 102)
+                .frame(height: model.rules.count == 1 ? 52 : 138)
                 .onChange(of: model.rules.count) { old, count in
                     if count > old { scroll.scrollTo(model.rules.last?.id, anchor: .bottom) }
                 }
@@ -134,24 +160,46 @@ struct ReaderWindow: View {
         VStack(spacing: 10) {
             HStack {
                 Text("识别结果").font(.headline)
-                Text("\(model.rows.count) 项 · \(model.pendingCount) 待核对")
+                Text("\(model.rows.count) 页 · \(model.pendingCount) 待核对")
                     .font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                Picker("筛选规则", selection: $model.ruleFilter) {
-                    Text("全部规则").tag(nil as UUID?)
-                    ForEach(model.enabled) { rule in Text(rule.name).tag(Optional(rule.id)) }
-                }.labelsHidden().frame(width: 116)
+                if let output = model.output {
+                    Button("打开结果") { NSWorkspace.shared.open(output.folder) }
+                } else if model.readyForExport {
+                    Button("保存结果") { model.saveSelection() }.disabled(!model.marked.isEmpty)
+                }
+                Button("删除所选 (\(model.marked.count))", role: .destructive) { confirmingDelete = true }
+                    .disabled(!model.readyForExport || model.marked.isEmpty)
+                    .alert("删除选中的 \(model.marked.count) 页？", isPresented: $confirmingDelete) {
+                        Button("取消", role: .cancel) {}
+                        Button("删除", role: .destructive) { model.saveSelection() }
+                    } message: {
+                        Text("将从列表和 output 中的 PDF 副本移除原页码 \(model.marked.sorted().map(String.init).joined(separator: "、"))，包括筛选隐藏的勾选项。原文件不变。")
+                    }
                 Toggle("只看待核对", isOn: $model.onlyPending)
             }
             Table(model.visible, selection: $model.selection) {
-                TableColumn("页码") { row in Text("\(row.id.page)").monospacedDigit() }.width(42)
-                TableColumn("规则", value: \.name).width(min: 60, ideal: 85, max: 140)
-                TableColumn("匹配内容") { row in
-                    Text(row.value.isEmpty ? "—" : row.value).monospacedDigit().lineLimit(1).help(row.value)
-                }
+                TableColumn("页码") { row in Text("\(row.id)").monospacedDigit() }.width(42)
                 TableColumn("状态") { row in
                     Text(row.status).foregroundStyle(row.pending ? Color.orange : Color.secondary)
                 }.width(84)
+                TableColumn("命中规则") { page in
+                    Text(page.match.value.isEmpty ? "—" : page.match.name)
+                }.width(min: 90, ideal: 125, max: 170)
+                TableColumn("匹配结果") { page in
+                    let row = page.match
+                    Text(row.value.isEmpty ? "—" : row.displayed ?? row.value)
+                        .monospacedDigit().lineLimit(1).help(row.value)
+                }
+                TableColumn("删除") { page in
+                    Toggle("删除第 \(page.id) 页", isOn: Binding(
+                        get: { model.marked.contains(page.id) },
+                        set: { checked in
+                            if checked { model.marked.insert(page.id) }
+                            else { model.marked.remove(page.id) }
+                        }
+                    )).toggleStyle(.checkbox).labelsHidden().disabled(!model.readyForExport)
+                }.width(42)
             }
             .overlay {
                 if model.visible.isEmpty {
@@ -329,5 +377,108 @@ private struct ReviewSheet: View {
                 }.buttonStyle(.borderedProminent).disabled(selected.isEmpty)
             }
         }.padding(24).frame(width: 454)
+    }
+}
+
+private struct DuplicateSheet: View {
+    @ObservedObject var model: ReaderModel
+    @Binding var removing: Set<Int>
+    @Environment(\.dismiss) private var dismiss
+    @State private var rule: UUID?
+    @State private var duplicates = [DuplicatePage]()
+    @State private var chosen = Set<Int>()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("导出去重 PDF").font(.title2.bold())
+            Picker("按编号去重", selection: $rule) {
+                Text("选择编号规则").tag(nil as UUID?)
+                ForEach(model.enabled) { item in Text(item.name).tag(Optional(item.id)) }
+            }
+            Text("按原页序保留首次出现的编号。未匹配、多个不同值和两端结果冲突的页面会保留。")
+                .foregroundStyle(.secondary)
+            List(duplicates) { duplicate in
+                Toggle(isOn: Binding(get: { chosen.contains(duplicate.id) }, set: { checked in
+                    if checked { chosen.insert(duplicate.id) } else { chosen.remove(duplicate.id) }
+                })) {
+                    HStack {
+                        Text("移除第 \(duplicate.id) 页")
+                        Spacer()
+                        Text(duplicate.value).monospacedDigit().lineLimit(1)
+                        Spacer()
+                        Text("保留第 \(duplicate.first) 页").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .overlay {
+                if duplicates.isEmpty { Text(rule == nil ? "请选择编号规则" : "没有重复编号").foregroundStyle(.secondary) }
+            }
+            HStack {
+                Text("移除 \(chosen.count) 页，副本保留 \((model.reader?.count ?? 0) - chosen.count) 页")
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("另存副本…") { removing = chosen; dismiss() }
+                    .buttonStyle(.borderedProminent).disabled(chosen.isEmpty)
+            }
+        }
+        .padding(22).frame(width: 560, height: 410)
+        .onAppear { rule = model.enabled.first?.id }
+        .onChange(of: rule) {
+            duplicates = rule.map { model.duplicates(for: $0) } ?? []
+            chosen = Set(duplicates.map(\.id))
+        }
+    }
+}
+
+private struct MatchFlow: View {
+    let rules: [Rule]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("每页只保留第一个匹配结果").font(.headline)
+            if rules.isEmpty {
+                Text("请启用至少一条有效规则。")
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        Text("读取一页").frame(width: 124, height: 28)
+                            .background(.blue.opacity(0.12), in: Capsule())
+                            .frame(width: 200).frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(rules) { rule in
+                            HStack(spacing: 8) {
+                                VStack(spacing: 2) {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "arrow.down")
+                                        if rule.id != rules.first?.id { Text("否").font(.caption) }
+                                    }.frame(height: 22)
+                                    Text(rule.name + "？").lineLimit(1).minimumScaleFactor(0.7)
+                                        .frame(width: 146, height: 60)
+                                        .background {
+                                            Path { path in
+                                                path.move(to: CGPoint(x: 73, y: 0))
+                                                path.addLine(to: CGPoint(x: 172, y: 30))
+                                                path.addLine(to: CGPoint(x: 73, y: 60))
+                                                path.addLine(to: CGPoint(x: -26, y: 30))
+                                                path.closeSubpath()
+                                            }.stroke(.blue, lineWidth: 1.4)
+                                        }
+                                }.frame(width: 200)
+                                HStack(spacing: 4) {
+                                    Text("是")
+                                    Image(systemName: "arrow.right")
+                                    Text("显示结果并停止").padding(9)
+                                        .background(.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                                }.padding(.top, 24)
+                            }
+                        }
+                        VStack(spacing: 3) {
+                            Label("否", systemImage: "arrow.down").font(.caption)
+                            Text("未匹配").frame(width: 124, height: 28)
+                                .background(.orange.opacity(0.15), in: Capsule())
+                        }.frame(width: 200).frame(maxWidth: .infinity, alignment: .leading)
+                    }.fixedSize().padding(3)
+                }.frame(width: 390, height: min(455, 90 + CGFloat(rules.count) * 84))
+            }
+        }.padding(18)
     }
 }

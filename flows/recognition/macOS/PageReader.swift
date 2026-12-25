@@ -90,3 +90,71 @@ actor PageReader {
         }
     }
 }
+
+extension PageReader {
+    func exportCopy(excluding removed: Set<Int>, to output: URL) throws {
+        let destination = output.standardizedFileURL.resolvingSymlinksInPath()
+        guard destination != document.documentURL?.standardizedFileURL.resolvingSymlinksInPath() else {
+            throw ReaderError("请为去重副本另选文件名。")
+        }
+        guard removed.count < count, removed.allSatisfy({ (1...count).contains($0) })
+        else { throw ReaderError("请检查待移除的页码。") }
+        let copy = PDFDocument()
+        for index in 0..<count where !removed.contains(index + 1) {
+            try Task.checkCancellation()
+            guard let page = document.page(at: index)?.copy() as? PDFPage else {
+                throw ReaderError("无法复制第 \(index + 1) 页。")
+            }
+            copy.insert(page, at: copy.pageCount)
+        }
+        let temp = output.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard copy.write(to: temp), let checked = CGPDFDocument(temp as CFURL),
+              checked.numberOfPages == count - removed.count else {
+            throw ReaderError("副本写入失败，请检查磁盘空间和保存权限。")
+        }
+        try Task.checkCancellation()
+        guard rename(temp.path, output.path) == 0 else { throw ReaderError("无法保存去重副本。") }
+    }
+}
+
+struct RecognitionOutput {
+    let folder: URL
+    var pdf: URL { folder.appendingPathComponent("资料.pdf") }
+    var xlsx: URL { folder.appendingPathComponent("识别结果.xlsx") }
+
+
+}
+
+extension PageReader {
+    func save(_ rows: [PageResult], to output: RecognitionOutput) throws {
+        let kept = Set(rows.map(\.id))
+        guard !rows.isEmpty, rows.map(\.id) == (1...count).filter(kept.contains) else {
+            throw ReaderError("请至少保留一页，并检查页序。")
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: output.folder, withIntermediateDirectories: true)
+        let staging = RecognitionOutput(folder: output.folder.appendingPathComponent(".save-\(UUID())"))
+        try fm.createDirectory(at: staging.folder, withIntermediateDirectories: false)
+        var cleanup = true
+        defer { if cleanup { try? fm.removeItem(at: staging.folder) } }
+        try staging.writeResults(rows)
+        try exportCopy(excluding: Set(1...count).subtracting(kept), to: staging.pdf)
+        try Task.checkCancellation()
+        // 先交换 PDF，若 Excel 更新失败则恢复上一份副本。
+        let existing = fm.fileExists(atPath: output.pdf.path)
+        let result = existing
+            ? renamex_np(staging.pdf.path, output.pdf.path, UInt32(RENAME_SWAP))
+            : rename(staging.pdf.path, output.pdf.path)
+        guard result == 0 else { throw ReaderError("无法更新资料 PDF。") }
+        if rename(staging.xlsx.path, output.xlsx.path) != 0 {
+            if existing {
+                guard rename(staging.pdf.path, output.pdf.path) == 0 else {
+                    cleanup = false
+                    throw ReaderError("保存失败，上一份 PDF 保留在 \(staging.pdf.path)")
+                }
+            } else { try fm.removeItem(at: output.pdf) }
+            throw ReaderError("无法更新识别结果。")
+        }
+    }
+}

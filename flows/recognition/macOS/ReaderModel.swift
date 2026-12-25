@@ -13,11 +13,16 @@ struct ReviewRequest: Identifiable {
 final class ReaderModel: ObservableObject {
     @Published private(set) var reader: PageReader?
     @Published private(set) var filename = ""
-    @Published var rules = [Rule.documentID()]
+    @Published var rules = Rule.projectPresets
     @Published var onlyPending = false
-    @Published var ruleFilter: UUID?
-    @Published var selection: RowID?
-    @Published private(set) var rows = [ResultRow]()
+    @Published var selection: Int?
+    @Published private(set) var results = UniqueResults()
+    @Published var marked = Set<Int>()
+    @Published private(set) var output: RecognitionOutput?
+    private var deleted = Set<Int>()
+    private var allRows = [ResultRow]()
+    var rows: [PageResult] { results.rows }
+    var readyForExport: Bool { canRun && pages.count == reader?.count }
     @Published private(set) var busy = false
     @Published private(set) var completed = 0
     @Published private(set) var total = 0
@@ -29,11 +34,18 @@ final class ReaderModel: ObservableObject {
     private var confirmations = [RowID: String]()
     private var job: Task<Void, Never>?
 
-    var enabled: [Rule] { rules.filter { $0.enabled && $0.problem == nil } }
-    var visible: [ResultRow] {
-        rows.filter { (!onlyPending || $0.pending) && (ruleFilter == nil || $0.id.rule == ruleFilter) }
+    var enabled: [Rule] { rules.filter { $0.enabled && $0.problem == nil }.sorted { $0.priority < $1.priority } }
+    var visible: [PageResult] { onlyPending ? rows.filter(\.pending) : rows }
+    var selected: ResultRow? {
+        guard let page = rows.first(where: { $0.id == selection }) else { return nil }
+        return page.match
     }
-    var selected: ResultRow? { visible.first { $0.id == selection } }
+    var batchCandidates: [ResultRow] {
+        var seen = Set<RegionID>()
+        return visible.filter(\.pending).map(\.match).filter {
+            $0.pc == nil && $0.error == nil && seen.insert($0.areaID).inserted
+        }
+    }
     var pendingCount: Int { rows.filter(\.pending).count }
     var canRun: Bool { !busy && reader != nil && !enabled.isEmpty && rules.allSatisfy { $0.problem == nil } }
 
@@ -55,10 +67,13 @@ final class ReaderModel: ObservableObject {
     func clear() {
         guard !busy else { return }
         selection = nil
-        ruleFilter = nil
         onlyPending = false
+        marked.removeAll()
+        deleted.removeAll()
+        output = nil
         pages.removeAll()
-        rows.removeAll()
+        allRows.removeAll()
+        results = UniqueResults()
         confirmations.removeAll()
         pcText.removeAll()
         reader = nil
@@ -67,15 +82,14 @@ final class ReaderModel: ObservableObject {
         message = "选择 PDF 后，先在本机识别。"
     }
 
-    private func makeRows(_ page: PageText, _ compiled: [CompiledRule]) -> [ResultRow] {
-        compiled.map { rule in
-            var row = page.row(rule)
-            if let text = pcText[row.areaID] {
-                row.pc = rule.hits(text).map(\.value).joined(separator: "、")
-            }
-            row.confirmed = confirmations[row.id]
-            return row
+    private func match(_ page: PageText, _ compiled: [CompiledRule]) -> ResultRow? {
+        guard var row = page.firstMatch(compiled) else { return nil }
+        if let text = pcText[row.areaID] {
+            let review = PageText(page: page.page, header: text, full: text)
+            row.pc = review.firstMatch(compiled)?.local ?? ""
         }
+        row.confirmed = confirmations[row.id]
+        return row
     }
 
     func rematch(previous: [Rule]? = nil) {
@@ -85,9 +99,21 @@ final class ReaderModel: ObservableObject {
             }.map(\.id)
             confirmations = confirmations.filter { !changed.contains($0.key.rule) }
         }
-        if !enabled.contains(where: { $0.id == ruleFilter }) { ruleFilter = nil }
         let compiled = enabled.compactMap(CompiledRule.init)
-        rows = pages.flatMap { makeRows($0, compiled) }
+        allRows.removeAll(keepingCapacity: true)
+        var unique = UniqueResults()
+        for page in pages where !deleted.contains(page.page) {
+            if let row = match(page, compiled) {
+                allRows.append(row)
+                unique.append(row)
+            }
+        }
+        results = unique
+        if pages.count == reader?.count && rows.count == pages.count - deleted.count,
+           rules.allSatisfy({ $0.problem == nil }), let output {
+            do { try output.writeResults(rows) }
+            catch { failure = "更新 Excel 失败。"+error.localizedDescription }
+        }
         selectVisible()
     }
 
@@ -128,11 +154,51 @@ final class ReaderModel: ObservableObject {
                 }
                 if Task.isCancelled { message = "已停止，保留前 \(completed) 页结果。"; return }
                 pages.append(page)
-                rows += makeRows(page, compiled)
+                if let row = match(page, compiled) {
+                    allRows.append(row)
+                    results.append(row)
+                }
                 completed = index
                 if selection == nil { selectVisible() }
             }
-            message = "已在 Mac 处理 \(pages.count) 页 · 修改规则可直接重新匹配"
+            await persist(reader, removing: [])
+        }
+    }
+
+    func saveSelection() {
+        guard readyForExport, let reader else { return }
+        let removing = marked
+        guard removing.count < rows.count else { failure = "PDF 至少需要保留一页。"; return }
+        start(1)
+        job = Task {
+            defer { finish() }
+            await persist(reader, removing: removing)
+        }
+    }
+
+    private func persist(_ reader: PageReader, removing: Set<Int>) async {
+        let kept = rows.filter { !removing.contains($0.id) }
+        let name = (filename as NSString).deletingPathExtension
+        let folder = Bundle.main.bundleURL.deletingLastPathComponent()
+            .appendingPathComponent("output")
+            .appendingPathComponent("\(name.prefix(48))_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6))")
+        let target = output ?? RecognitionOutput(folder: folder)
+        message = "正在保存识别结果和 PDF…"
+        do {
+            try await reader.save(kept, to: target)
+            if !removing.isEmpty {
+                deleted.formUnion(removing)
+                marked.removeAll()
+                allRows.removeAll { removing.contains($0.id.page) }
+                var unique = UniqueResults()
+                for row in allRows { unique.append(row) }
+                results = unique
+            }
+            output = target
+            message = "已保存到 output · 保留 \(kept.count) 页"
+        } catch {
+            message = "未保存，列表未删除。"
+            if !Task.isCancelled { failure = error.localizedDescription }
         }
     }
 
@@ -200,6 +266,33 @@ final class ReaderModel: ObservableObject {
         guard !busy else { return }
         confirmations[row.id] = ""
         rematch()
+    }
+
+    func duplicates(for rule: UUID) -> [DuplicatePage] {
+        UniqueResults.duplicates(in: allRows, rule: rule)
+    }
+
+    func export(_ removed: Set<Int>) {
+        guard readyForExport, let reader, !removed.isEmpty else { return }
+        let removed = removed.union(deleted)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = (filename as NSString).deletingPathExtension + "_去重.pdf"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        start(1)
+        message = "正在保存去重副本…"
+        job = Task {
+            defer { finish() }
+            do {
+                try await reader.exportCopy(excluding: removed, to: url)
+                message = "已移除 \(removed.count) 页，副本保留 \(reader.count - removed.count) 页。"
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch {
+                message = "导出已停止。"
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
     }
 
     func cancel() { job?.cancel() }
